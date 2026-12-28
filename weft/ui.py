@@ -853,6 +853,11 @@ class WeftAppState:
 
         with self.lock:
             con = self.con
+            before_load = ingest_mod.load_revision(con) if select else None
+
+            def raw_reloaded() -> bool:
+                return bool(select) and (force or ingest_mod.load_revision(con) != before_load)
+
             check_detail_holder: dict[str, list[dict[str, Any]]] = {"checks": []}
             ingest_holder: dict[str, list[dict[str, Any]]] = {"loads": []}
             build_holder: dict[str, list[str]] = {"ran": []}
@@ -871,7 +876,7 @@ class WeftAppState:
                 return res
 
             def _do_build():
-                ran = models_mod.build(con, self.models_dir, select)
+                ran = models_mod.build(con, self.models_dir, select, refresh_all=raw_reloaded())
                 build_holder["ran"] = ran
                 return ran
 
@@ -901,6 +906,7 @@ class WeftAppState:
                         for r in results
                     ],
                     "loads": ingest_holder["loads"],
+                    "raw_reload_full_build": raw_reloaded(),
                     "built": build_holder["ran"],
                     "checks": check_detail_holder["checks"],
                 }

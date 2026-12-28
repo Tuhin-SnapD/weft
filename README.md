@@ -28,7 +28,7 @@ Typed CSV loads · SQL model DAG · Quarantine · Zero-row checks · Retries · 
 
 - **Idempotent by content, not filename.** `meta.loads` stores each source file's SHA-256 hash; rerunning unchanged bytes is a no-op unless `--force` is passed.
 - **Honest ingestion with reject tables.** Every CSV is read as text (`all_varchar=true`), cast via `TRY_CAST`, and split into `raw.<table>` and `raw.<table>__rejected` with the exact uncastable column named in `reject_reason`.
-- **Plain SQL model DAG.** Models in `models/*.sql` declare `-- depends:` headers; execution order is computed topologically, cycles and missing dependencies are refused, and `--select` rebuilds only a model and its upstream dependencies.
+- **Plain SQL model DAG.** Models in `models/*.sql` declare `-- depends:` headers; execution order is computed topologically, cycles and missing dependencies are refused, and `--select` rebuilds a model and its downstream dependents, reusing existing upstream tables and building missing prerequisites.
 - **Quarantine instead of dropping.** Quality rules route bad trips to `main.trips_quarantine` with a rule name. A reconciliation check asserts `staged = clean + quarantined`, so rows can never vanish silently.
 - **Checks are SQL that must find nothing.** Each file in `checks/*.sql` returns the offending rows. A failure prints and displays the actual bad rows, not just a boolean.
 - **Explicit retries & run history.** Tasks run with a configurable retry budget and exponential backoff. Every run logs status, attempt count, timing, and error details to `meta.runs`.
@@ -127,7 +127,7 @@ Start the workbench anytime with `weft ui --warehouse weft.duckdb --port 8765`. 
     </td>
     <td width="50%" align="center">
       <img src="docs/ui-models.png" alt="Model DAG view" /><br />
-      <sub><b>Model DAG</b> — dynamic lineage, upstream <code>--select</code> highlighting, SQL &amp; preview</sub>
+      <sub><b>Model DAG</b> — dynamic lineage, downstream <code>--select</code> highlighting, SQL &amp; preview</sub>
     </td>
   </tr>
   <tr>
@@ -161,11 +161,25 @@ Common options work **before or after** any subcommand:
 | Command | Description |
 | --- | --- |
 | `weft ingest [--force]` | Read CSVs as text, cast via `TRY_CAST`, write clean + `__rejected` tables, record SHA-256 in `meta.loads` |
-| `weft build [--select MODEL ...]` | Run SQL models in topological order; `--select` rebuilds only the named models and what they depend on |
+| `weft build [--select MODEL ...]` | Run SQL models in topological order; `--select` rebuilds the named models, downstream dependents, and missing prerequisites |
 | `weft check` | Run all SQL checks in `checks/`; exits `1` if any check returns rows |
 | `weft run [--force] [--select ...] [--retries N]` | Run `ingest → build → check` as one orchestrated run with retries (default `2`) logged to `meta.runs` |
 | `weft status` | Print loaded sources from `meta.loads` and recent task runs from `meta.runs` |
 | `weft ui [--host H] [--port P] [--no-browser]` | Start the local web UI workbench (default `127.0.0.1:8765`) |
+
+A selected build assumes already-materialized upstream dependencies are current.
+It rebuilds each named model and every downstream dependent in dependency order,
+also building any missing prerequisite (and its dependents). For example,
+`weft build --select stg_trips` refreshes quarantine, fact and hourly aggregate
+tables; `weft build --select fct_trips` refreshes the fact and aggregate while
+leaving existing staging and dimension tables alone. Model replacements are
+atomic, so a failed downstream model does not leave a partially replaced set.
+
+`weft run --select ...` first ingests the raw inputs. If any input is actually
+reloaded during that run, it rebuilds all models and reports the full refresh:
+the graph declares model dependencies, not raw-source lineage. If ingest skips
+every input, the normal selection applies. After a separate manual ingest,
+select the affected model roots or run a full build to ensure freshness.
 
 ## Verified Sample Data Evidence
 
@@ -227,16 +241,16 @@ python -m pytest tests -q
 ```
 
 ```console
-...................                                                      [100%]
-19 passed in 2.13s
+..........................................                               [100%]
+42 passed
 ```
 
-Tests cover idempotent loads, `--force` reloads, uncastable timestamp rejection with column naming, dependency ordering, cycle/missing-dep refusal, upstream `--select`, failing checks on broken fact tables, retry recovery and exhaustion logging, read-only SQL console guards, rolled-back check-break simulations, in-memory `TRY_CAST` testing, and retry simulation.
+Tests cover idempotent loads, `--force` reloads, uncastable timestamp rejection with column naming, dependency ordering, cycle/missing-dep refusal, downstream `--select`, reuse and creation of prerequisites, atomic rollback, failing checks on broken fact tables, retry recovery and exhaustion logging, read-only SQL console guards, rolled-back check-break simulations, in-memory `TRY_CAST` testing, and retry simulation.
 
 ## What It Intentionally Does Not Do
 
 - **No cloud warehouse.** Runs on a local DuckDB file — no BigQuery, Snowflake, or Spark bindings.
-- **No dbt.** The model runner is ~110 lines of Python over plain SQL; no macros, Jinja, or incremental materialisations.
+- **No dbt.** The model runner is plain Python over SQL; no macros, Jinja, or incremental materialisations.
 - **No scheduler.** `run` executes once; no Airflow, Dagster, cron, or partition backfills.
 - **Full refresh only.** Every selected model rebuilds cleanly via `CREATE OR REPLACE TABLE`.
 - **No streaming.** Batch CSV files only.

@@ -60,6 +60,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     """The whole pipeline as one retrying run, with every attempt logged."""
     con = _connect(args)
     select = set(args.select) if args.select else None
+    before_load = ingest_mod.load_revision(con) if select else None
+
+    def raw_reloaded() -> bool:
+        return bool(select) and (args.force or ingest_mod.load_revision(con) != before_load)
+
+    def _run_build():
+        return models_mod.build(con, args.models, select, refresh_all=raw_reloaded())
+
     def _run_checks():
         check_results = checks_mod.run(con, args.checks)
         failed = [c for c in check_results if not c.ok]
@@ -75,7 +83,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     tasks = [
         Task("ingest", lambda: ingest_mod.load_all(con, force=args.force), retries=args.retries),
-        Task("build", lambda: models_mod.build(con, args.models, select), retries=args.retries, depends=("ingest",)),
+        Task("build", _run_build, retries=args.retries, depends=("ingest",)),
         Task("check", _run_checks, retries=0, depends=("build",)),
     ]
     try:
@@ -84,6 +92,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"run failed: {exc}", file=sys.stderr)
         return 1
 
+    if raw_reloaded():
+        print("Raw inputs reloaded; rebuilt all models to keep the warehouse consistent.")
     for result in results:
         print(f"{result.name:<8} {result.seconds:>6.2f}s  attempts={result.attempts}")
     return 0
@@ -148,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("build", parents=[sub_common], help="run the SQL models in dependency order")
-    p.add_argument("--select", nargs="*", help="rebuild these models and what they depend on")
+    p.add_argument("--select", nargs="*", help="rebuild these models, their dependents, and any missing prerequisites")
     p.set_defaults(func=cmd_build)
 
     p = sub.add_parser("check", parents=[sub_common], help="run the data checks")
@@ -156,7 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("run", parents=[sub_common], help="ingest, build and check as one retrying run")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--select", nargs="*", help="rebuild these models and what they depend on")
+    p.add_argument("--select", nargs="*", help="rebuild selected models, dependents and missing prerequisites (all models if raw inputs reload)")
     p.add_argument("--retries", type=int, default=2, help="retries per task on failure")
     p.set_defaults(func=cmd_run)
 

@@ -4,7 +4,7 @@
   const VIEW_META = {
     overview: { title: "Overview", subtitle: "Typed, idempotent ELT pipeline over local DuckDB" },
     ingest: { title: "Ingest & Idempotency", subtitle: "SHA-256 content gating, TRY_CAST typing, and reject tables" },
-    models: { title: "Model DAG", subtitle: "SQL models ordered by -- depends: headers with upstream --select" },
+    models: { title: "Model DAG", subtitle: "SQL models in dependency order; --select rebuilds downstream models" },
     quarantine: { title: "Quarantine", subtitle: "Rows breaking quality rules are isolated with reasons, never dropped" },
     checks: { title: "Data Checks", subtitle: "SQL assertions that must return zero offending rows" },
     analytics: { title: "Analytics & Marts", subtitle: "Aggregated borough/hour mart and searchable fact table" },
@@ -407,10 +407,11 @@
       const res = await apiPost("/api/run", { force, retries, ...extraBody });
       if (res.ok) {
         const summary = res.tasks.map((t) => `<span class="pill ok mono">${esc(t.name)} ${t.seconds.toFixed(2)}s (attempts=${t.attempts})</span>`).join(" ");
+        const refreshNote = res.raw_reload_full_build ? " · Raw inputs reloaded; all models rebuilt" : "";
         const loadNote = (res.loads || [])
           .map((l) => `${esc(l.source)}: ${l.skipped ? "skipped" : `loaded ${l.loaded}`}`)
           .join(", ");
-        showBanner("ok", `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong>Pipeline succeeded</strong>${summary}<span class="muted small">${loadNote}</span></div>`);
+        showBanner("ok", `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong>Pipeline succeeded</strong>${summary}<span class="muted small">${loadNote}${refreshNote}</span></div>`);
         toast("Pipeline completed cleanly", "ok");
       } else {
         showBanner("bad", `<div><strong>Pipeline failed:</strong> <span class="mono small">${esc(res.error)}</span></div>`);
@@ -995,7 +996,7 @@
     if (!data) return `<div class="loading-state">Loading models…</div>`;
     const models = data.models || [];
     const selected = models.find((m) => m.name === state.selectedModel) || models[0];
-    const { upstream } = computeLineage(models, selected ? selected.name : "");
+    const { downstream } = computeLineage(models, selected ? selected.name : "");
 
     return `
       ${data.error ? `<div class="run-banner bad"><strong>Model graph error:</strong> ${esc(data.error)}</div>` : ""}
@@ -1012,8 +1013,8 @@
           <div class="dag-canvas">${renderDagSvg(models)}</div>
           <div class="legend">
             <span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>Selected</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--accent-blue)"></span>Upstream (--select includes)</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--warn)"></span>Downstream (not rebuilt by --select)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--accent-blue)"></span>Upstream (existing tables reused)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--warn)"></span>Downstream (rebuilt by --select)</span>
             <span class="legend-item"><span class="legend-dot" style="background:var(--ok)"></span>Rebuilt in last run</span>
           </div>
         </div>
@@ -1034,8 +1035,9 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <span class="pill ok mono">${fmtNum(selected.row_count)} rows</span>
               <span class="pill neutral mono">layer ${selected.layer}</span>
-              <span class="pill blue mono">${upstream.size + 1} model(s) in --select</span>
+              <span class="pill blue mono">${downstream.size + 1} model(s) in selection + downstream</span>
             </div>
+            <div class="small dim">Missing prerequisites and their dependents are also rebuilt.</div>
             <div class="small">
               <span class="dim">Depends on:</span>
               ${selected.depends.length ? selected.depends.map((d) => `<button class="chip mono" data-pick-model="${esc(d)}">${esc(d)}</button>`).join(" ") : '<span class="muted">raw schema only</span>'}

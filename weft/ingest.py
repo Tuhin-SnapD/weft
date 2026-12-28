@@ -161,5 +161,12 @@ def load(con: duckdb.DuckDBPyConnection, source: Source, force: bool = False) ->
     return LoadResult(source.table, loaded, rejected, skipped=False)
 
 
+def load_revision(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str, dt.datetime]]:
+    """Snapshot the manifest, including forced reloads of unchanged bytes."""
+    return con.execute(
+        f"SELECT source, sha256, loaded_at FROM {META_SCHEMA}.loads ORDER BY source"
+    ).fetchall()
+
+
 def load_all(con: duckdb.DuckDBPyConnection, force: bool = False) -> list[LoadResult]:
     return [load(con, source, force=force) for source in SOURCES.values()]

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import duckdb
 
+from .warehouse import table_exists
+
 HEADER_RE = re.compile(r"^--\s*(?P<key>depends|name|description):\s*(?P<value>.+?)\s*$")
 
 
@@ -57,21 +59,25 @@ def discover(models_dir: str | pathlib.Path) -> dict[str, Model]:
     return models
 
 
-def order(models: dict[str, Model], select: set[str] | None = None) -> list[str]:
-    """Topologically sort the models, optionally keeping only what a selection needs."""
-    wanted = set(models) if not select else set()
-    if select:
-        missing = select - set(models)
-        if missing:
-            raise ModelError(f"no such model: {', '.join(sorted(missing))}")
-        stack = list(select)
-        while stack:
-            name = stack.pop()
-            if name in wanted:
-                continue
-            wanted.add(name)
-            stack.extend(models[name].depends)
+def _validate_selection(models: dict[str, Model], select: set[str] | None) -> None:
+    missing = (select or set()) - models.keys()
+    if missing:
+        raise ModelError(f"no such model: {', '.join(sorted(missing))}")
 
+
+def order(
+    models: dict[str, Model],
+    select: set[str] | None = None,
+    *,
+    available: set[str] | None = None,
+) -> list[str]:
+    """Topologically sort the graph and select models plus their dependents.
+
+    If materialized tables are supplied, also include missing prerequisites
+    (and their dependents). Without warehouse information, only the selected
+    models and their downstream closure are requested.
+    """
+    _validate_selection(models, select)
     ordered: list[str] = []
     state: dict[str, str] = {}
 
@@ -89,19 +95,52 @@ def order(models: dict[str, Model], select: set[str] | None = None) -> list[str]
         state[name] = "done"
         ordered.append(name)
 
-    for name in sorted(wanted):
+    # Validate the entire graph before any selected build can change the warehouse.
+    for name in sorted(models):
         visit(name)
-    return ordered
+    if not select:
+        return ordered
+
+    dependents: dict[str, list[str]] = {name: [] for name in models}
+    for name, model in models.items():
+        for dep in model.depends:
+            dependents[dep].append(name)
+
+    existing = models.keys() if available is None else available
+    wanted: set[str] = set()
+    stack = list(select)
+    while stack:
+        name = stack.pop()
+        if name in wanted:
+            continue
+        wanted.add(name)
+        stack.extend(dependents[name])
+        stack.extend(dep for dep in models[name].depends if dep not in existing)
+
+    return [name for name in ordered if name in wanted]
 
 
 def build(
     con: duckdb.DuckDBPyConnection,
     models_dir: str | pathlib.Path,
     select: set[str] | None = None,
+    *,
+    refresh_all: bool = False,
 ) -> list[str]:
-    """Replace the selected tables atomically and return their build order."""
+    """Replace a consistent set of model tables atomically, in dependency order.
+
+    Reuse existing upstream tables on a selected build. A pipeline that
+    reloaded raw sources can request a full refresh instead, since raw-to-model
+    dependencies are not declared in the graph.
+    """
     models = discover(models_dir)
-    ordered = order(models, select)
+    _validate_selection(models, select)
+    if refresh_all:
+        select = None
+    available = {name for name in models if table_exists(con, "main", name)} if select else None
+    ordered = order(models, select, available=available)
+    if not ordered:
+        return []
     con.begin()
     try:
         for name in ordered:

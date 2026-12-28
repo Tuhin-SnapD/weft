@@ -55,11 +55,10 @@ def test_ui_full_pipeline_and_read_endpoints(app):
     assert by_name["trips_quarantine"]["layer"] < by_name["fct_trips"]["layer"]
     assert by_name["fct_trips"]["layer"] < by_name["agg_borough_hourly"]["layer"]
 
-    # Selective build rebuilds fct_trips and its upstream dependencies only
+    # Selective build reuses existing upstream tables and rebuilds downstream.
     built = app.action_build({"select": ["fct_trips"]})
     ran_names = [r["name"] for r in built["ran"]]
-    assert ran_names[-1] == "fct_trips"
-    assert "agg_borough_hourly" not in ran_names
+    assert ran_names == ["fct_trips", "agg_borough_hourly"]
 
     # Quarantine & analytics endpoints
     q = app.get_quarantine()
@@ -73,6 +72,27 @@ def test_ui_full_pipeline_and_read_endpoints(app):
     runs = app.get_runs()
     assert len(runs["runs"]) == 1
     assert len(runs["runs"][0]["tasks"]) == 3
+
+
+def test_ui_selected_run_reports_full_refresh_only_when_raw_inputs_reload(app):
+    initial = app.action_run({"select": ["fct_trips"]})
+    assert initial["ok"]
+    assert initial["raw_reload_full_build"]
+    assert set(initial["built"]) == {
+        "stg_trips", "dim_zones", "trips_quarantine", "fct_trips", "agg_borough_hourly"
+    }
+
+    unchanged = app.action_run({"select": ["fct_trips"]})
+    assert unchanged["ok"]
+    assert not unchanged["raw_reload_full_build"]
+    assert all(load["skipped"] for load in unchanged["loads"])
+    assert unchanged["built"] == ["fct_trips", "agg_borough_hourly"]
+
+    forced = app.action_run({"select": ["fct_trips"], "force": True})
+    assert forced["ok"]
+    assert forced["raw_reload_full_build"]
+    assert forced["built"] == initial["built"]
+    assert all(not load["skipped"] for load in forced["loads"])
 
 
 def test_ui_sql_workbench_is_read_only(app):
